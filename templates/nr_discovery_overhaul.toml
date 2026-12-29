@@ -1,0 +1,47 @@
+# ============================================================
+# NR Discovery Overhaul 配置文件
+# 保存后局内约 1 秒自动热重载
+# ============================================================
+
+[general]
+enabled = true
+base_discovery = 100.0
+cap_discovery = 350.0
+curve_exponent = 0.50
+team_max_discovery = true
+auto_reload_config = true
+
+[dormant_power]
+enabled = true
+max_target_hit_chance = 1.00
+enable_pool_upgrade = true
+upgrade_target_table_id = 4200300
+max_blue_to_purple_pool_chance = 0.85
+max_special_to_numeric_pool_chance = 0.85
+cross_pool_whitelist_redirect = true
+max_cross_pool_redirect_chance = 1.00
+whitelist_buff_ids = []
+same_name_tier_pairs = [
+  8000000, 8000001, 8010000, 8010001, 8010100, 8010101, 8020000, 8020001,
+  8020200, 8020201, 8100000, 8100001, 8100500, 8100501, 8120000, 8120001,
+  8200000, 8200001, 8200500, 8200501, 8210700, 8210701, 8230000, 8230001,
+  8330103, 8330104, 8440000, 8440001
+]
+
+[weapon_passive]
+enabled = true
+allow_cross_rarity = true
+max_tier1_to_tier2_chance = 0.85
+tier3_jump_threshold = 300.0
+max_tier1_to_tier3_chance = 0.85
+max_tier2_to_tier3_chance = 1.00
+allow_extended_tiers = true
+max_extended_tier_chance = 1.00
+enable_effect_weighting = true
+max_effect_hit_chance = 1.00
+whitelist_effect_ids = []
+
+[debug]
+enabled = true
+verbose_log = false
+enable_hotkeys = false

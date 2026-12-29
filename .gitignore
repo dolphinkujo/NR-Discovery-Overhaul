@@ -1,0 +1,27 @@
+# Game assets, local toolchains, external references, and build outputs
+work_data/
+toolchain/
+refs/
+build/
+dist/
+release/
+
+# Local analysis scripts & spreadsheets (not part of open-source distribution)
+docs/*.xlsx
+tools/*
+!tools/build_dll.ps1
+!tools/build_configurator_exe.ps1
+!tools/verify_dll.py
+
+# Runtime logs, telemetry, user states, and Python caches
+*.log
+*.pdb
+*.tmp
+*_state.json
+*_cmd.txt
+ui_state.json
+__pycache__/
+*.py[cod]
+.vscode/
+.DS_Store
+Thumbs.db
