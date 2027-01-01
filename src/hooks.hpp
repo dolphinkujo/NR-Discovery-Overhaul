@@ -51,6 +51,10 @@ inline FILETIME g_active_ptr_mtime{};
 inline bool g_active_ptr_has_mtime = false;
 inline std::atomic<bool> g_running{true};
 inline std::atomic<bool> g_hooks_ready{false};
+inline bool g_overlay_has_unsynced_wl = false;
+inline std::vector<int32_t> g_overlay_last_buff_ids;
+inline std::vector<int32_t> g_overlay_last_tier_pairs;
+inline std::vector<int32_t> g_overlay_last_wep_ids;
 
 inline std::string WideToUtf8(const std::wstring& ws) {
     if (ws.empty()) return {};
@@ -1421,6 +1425,38 @@ inline bool RebindDataDirectory(const std::filesystem::path& new_dir, const char
     }
 
     ReloadConfig(reason);
+
+    // If the user already edited whitelists in-game before connecting a configurator from
+    // a different directory, preserve those in-game selections and sync them to the new TOML.
+    if (!same_dir && g_overlay_has_unsynced_wl) {
+        ModConfig snap;
+        {
+            std::lock_guard<std::mutex> lock(g_cfg_mtx);
+            g_cfg.whitelist_buff_ids.clear();
+            for (int32_t id : g_overlay_last_buff_ids) g_cfg.whitelist_buff_ids.insert(id);
+            if (!g_overlay_last_tier_pairs.empty()) {
+                g_cfg.lower_to_higher_buff.clear();
+                for (size_t i = 0; i + 1 < g_overlay_last_tier_pairs.size(); i += 2) {
+                    if (g_overlay_last_tier_pairs[i] != g_overlay_last_tier_pairs[i + 1]) {
+                        g_cfg.lower_to_higher_buff[g_overlay_last_tier_pairs[i]] = g_overlay_last_tier_pairs[i + 1];
+                    }
+                }
+            }
+            g_cfg.whitelist_effect_ids.clear();
+            for (int32_t id : g_overlay_last_wep_ids) g_cfg.whitelist_effect_ids.insert(id);
+            g_cfg.revision = ++g_cfg_rev_counter;
+            snap = g_cfg;
+        }
+        if (cfg_util::SaveWhitelistsToToml(g_cfg_path, snap, g_overlay_last_buff_ids, g_overlay_last_tier_pairs, g_overlay_last_wep_ids)) {
+            FILETIME ft{};
+            if (QueryConfigWriteTime(ft)) {
+                g_cfg_last_write = ft;
+                g_cfg_has_mtime = true;
+            }
+            Log("[Session:%s] Synced prior in-game whitelist changes -> %s (buffs=%zu, weapons=%zu).",
+                reason, WideToUtf8(g_cfg_path).c_str(), g_overlay_last_buff_ids.size(), g_overlay_last_wep_ids.size());
+        }
+    }
     return true;
 }
 
@@ -1533,6 +1569,10 @@ inline void ApplyOverlaySelection(
 
         g_cfg.revision = ++g_cfg_rev_counter;
         snap = g_cfg;
+        g_overlay_has_unsynced_wl = true;
+        g_overlay_last_buff_ids = buff_ids;
+        g_overlay_last_tier_pairs = tier_pairs;
+        g_overlay_last_wep_ids = wep_ids;
     }
 
     bool saved = cfg_util::SaveWhitelistsToToml(g_cfg_path, snap, buff_ids, tier_pairs, wep_ids);

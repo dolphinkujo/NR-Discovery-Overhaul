@@ -3,11 +3,17 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef DIRECTINPUT_VERSION
+#define DIRECTINPUT_VERSION 0x0800
+#endif
 #include <windows.h>
+#include <windowsx.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
 #include <xinput.h>
+#include <dinput.h>
+#include <imm.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1303,6 +1309,322 @@ inline void WakeWindowThreadForInputSync() {
 }
 
 // ============================================================
+// In-Game Chinese IME Host (DirectInput release + RIDEV_NOLEGACY strip + IMM32)
+// Dynamically loads imm32.dll so PE imports remain minimal.
+// ============================================================
+namespace ime_host {
+
+struct ImmApi {
+    using FnGetCtx     = HIMC(WINAPI*)(HWND);
+    using FnRelCtx     = BOOL(WINAPI*)(HWND, HIMC);
+    using FnCreateCtx  = HIMC(WINAPI*)();
+    using FnDestroyCtx = BOOL(WINAPI*)(HIMC);
+    using FnAssocCtx   = HIMC(WINAPI*)(HWND, HIMC);
+    using FnGetCompW   = LONG(WINAPI*)(HIMC, DWORD, LPVOID, DWORD);
+    using FnSetCompWnd = BOOL(WINAPI*)(HIMC, LPCOMPOSITIONFORM);
+    using FnSetCandWnd = BOOL(WINAPI*)(HIMC, LPCANDIDATEFORM);
+    using FnNotify     = BOOL(WINAPI*)(HIMC, DWORD, DWORD, DWORD);
+
+    HMODULE      mod = nullptr;
+    FnGetCtx     GetContext = nullptr;
+    FnRelCtx     ReleaseContext = nullptr;
+    FnCreateCtx  CreateContext = nullptr;
+    FnDestroyCtx DestroyContext = nullptr;
+    FnAssocCtx   AssociateContext = nullptr;
+    FnGetCompW   GetCompositionStringW = nullptr;
+    FnSetCompWnd SetCompositionWindow = nullptr;
+    FnSetCandWnd SetCandidateWindow = nullptr;
+    FnNotify     NotifyIME = nullptr;
+    bool         tried = false;
+
+    bool EnsureLoaded() {
+        if (tried) return (GetContext && ReleaseContext && AssociateContext && GetCompositionStringW);
+        tried = true;
+        mod = GetModuleHandleW(L"imm32.dll");
+        if (!mod) mod = LoadLibraryW(L"imm32.dll");
+        if (!mod) return false;
+        GetContext            = reinterpret_cast<FnGetCtx>(GetProcAddress(mod, "ImmGetContext"));
+        ReleaseContext        = reinterpret_cast<FnRelCtx>(GetProcAddress(mod, "ImmReleaseContext"));
+        CreateContext         = reinterpret_cast<FnCreateCtx>(GetProcAddress(mod, "ImmCreateContext"));
+        DestroyContext        = reinterpret_cast<FnDestroyCtx>(GetProcAddress(mod, "ImmDestroyContext"));
+        AssociateContext      = reinterpret_cast<FnAssocCtx>(GetProcAddress(mod, "ImmAssociateContext"));
+        GetCompositionStringW = reinterpret_cast<FnGetCompW>(GetProcAddress(mod, "ImmGetCompositionStringW"));
+        SetCompositionWindow  = reinterpret_cast<FnSetCompWnd>(GetProcAddress(mod, "ImmSetCompositionWindow"));
+        SetCandidateWindow    = reinterpret_cast<FnSetCandWnd>(GetProcAddress(mod, "ImmSetCandidateWindow"));
+        NotifyIME             = reinterpret_cast<FnNotify>(GetProcAddress(mod, "ImmNotifyIME"));
+        return (GetContext && ReleaseContext && AssociateContext && GetCompositionStringW);
+    }
+};
+
+inline ImmApi                  g_imm;
+inline std::atomic<bool>       want{false};
+inline std::atomic<bool>       loop_translates{false};
+inline std::atomic<LONG>       caret_x{-1};
+inline std::atomic<LONG>       caret_y{-1};
+inline std::atomic<LONG>       caret_h{0};
+inline UINT                    wake_msg = 0;
+inline thread_local bool       self_translate = false;
+
+// Window-thread state
+inline bool                        on = false;
+inline bool                        swapped = false;
+inline HIMC                        ours = nullptr;
+inline HIMC                        prev = nullptr;
+inline std::vector<RAWINPUTDEVICE> stripped_raw;
+inline uint64_t                    next_raw_check_ms = 0;
+
+// Composition string shared between window thread & render thread
+inline std::mutex              compose_mtx;
+inline std::wstring            compose_w;
+inline std::atomic<uint64_t>   compose_ended_ms{0};
+
+// Game DirectInput thread keyboard release tracking
+inline bool                    di_kbd_released = false;
+inline IDirectInputDevice8W*   di_kbd_dev = nullptr;
+
+inline void SetCompose(const std::wstring& s) {
+    bool was_non_empty = false;
+    {
+        std::lock_guard<std::mutex> lock(compose_mtx);
+        was_non_empty = !compose_w.empty();
+        compose_w = s;
+    }
+    if (was_non_empty && s.empty()) {
+        compose_ended_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+}
+
+inline std::wstring GetCompose() {
+    std::lock_guard<std::mutex> lock(compose_mtx);
+    return compose_w;
+}
+
+inline bool IsComposing() {
+    {
+        std::lock_guard<std::mutex> lock(compose_mtx);
+        if (!compose_w.empty()) return true;
+    }
+    uint64_t ended = compose_ended_ms.load(std::memory_order_relaxed);
+    return ended != 0 && (GetTickCount64() - ended) < 150ULL;
+}
+
+inline void SetWant(bool enable) {
+    bool prev_want = want.exchange(enable, std::memory_order_acq_rel);
+    if (prev_want != enable) {
+        if (!wake_msg) wake_msg = RegisterWindowMessageW(L"NRDO_ImeSync");
+        if (g_game_hwnd && IsWindow(g_game_hwnd)) {
+            PostMessageW(g_game_hwnd, wake_msg, 0, 0);
+        }
+    }
+}
+
+inline void UpdateCaretFromBackbuffer(HWND hwnd, float bb_x, float bb_y, float bb_h) {
+    if (!hwnd) return;
+    RECT rc{};
+    uint32_t bw = g_bb_width.load(std::memory_order_relaxed);
+    uint32_t bh = g_bb_height.load(std::memory_order_relaxed);
+    if (bw == 0 || bh == 0 || !GetClientRect(hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
+    float sx = static_cast<float>(rc.right - rc.left) / static_cast<float>(bw);
+    float sy = static_cast<float>(rc.bottom - rc.top) / static_cast<float>(bh);
+    caret_x.store(static_cast<LONG>(std::lround(bb_x * sx)), std::memory_order_relaxed);
+    caret_y.store(static_cast<LONG>(std::lround(bb_y * sy)), std::memory_order_relaxed);
+    caret_h.store(static_cast<LONG>(std::lround(bb_h * sy)), std::memory_order_relaxed);
+}
+
+inline void PlaceIme(HWND h) {
+    if (!g_imm.EnsureLoaded() || !g_imm.SetCompositionWindow || !g_imm.SetCandidateWindow) return;
+    LONG x = caret_x.load(std::memory_order_relaxed);
+    LONG y = caret_y.load(std::memory_order_relaxed);
+    LONG ch = caret_h.load(std::memory_order_relaxed);
+    if (x < 0) return;
+    HIMC c = g_imm.GetContext(h);
+    if (!c) return;
+    COMPOSITIONFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos = {x, y};
+    g_imm.SetCompositionWindow(c, &cf);
+    CANDIDATEFORM cand{};
+    cand.dwIndex = 0;
+    cand.dwStyle = CFS_EXCLUDE;
+    cand.ptCurrentPos = {x, y + ch};
+    cand.rcArea = {x, y, x + 2, y + ch};
+    g_imm.SetCandidateWindow(c, &cand);
+    g_imm.ReleaseContext(h, c);
+}
+
+inline void ToggleLegacyRawKeyboard(HWND h, bool open_typing) {
+    UINT count = 0;
+    if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == static_cast<UINT>(-1) || count == 0) {
+        if (!open_typing) stripped_raw.clear();
+        return;
+    }
+    std::vector<RAWINPUTDEVICE> now(count);
+    if (GetRegisteredRawInputDevices(now.data(), &count, sizeof(RAWINPUTDEVICE)) == static_cast<UINT>(-1)) return;
+    now.resize(count);
+    for (const RAWINPUTDEVICE& d : now) {
+        if (d.usUsagePage != 1 || d.usUsage != 6) continue; // keyboard
+        if (open_typing) {
+            if (!(d.dwFlags & RIDEV_NOLEGACY) || (d.hwndTarget && d.hwndTarget != h)) continue;
+            RAWINPUTDEVICE w = d;
+            w.dwFlags &= ~(RIDEV_NOLEGACY | RIDEV_APPKEYS);
+            if (RegisterRawInputDevices(&w, 1, sizeof(w))) {
+                stripped_raw.push_back(d);
+            }
+        } else {
+            for (const RAWINPUTDEVICE& was : stripped_raw) {
+                if (d.hwndTarget == was.hwndTarget &&
+                    d.dwFlags == (was.dwFlags & ~(RIDEV_NOLEGACY | RIDEV_APPKEYS))) {
+                    RAWINPUTDEVICE r = was;
+                    RegisterRawInputDevices(&r, 1, sizeof(r));
+                }
+            }
+        }
+    }
+    if (!open_typing) stripped_raw.clear();
+}
+
+inline void Sync(HWND h) {
+    const bool w = want.load(std::memory_order_acquire);
+    if (w && !on) {
+        on = true;
+        const char* ctx_kind = "none";
+        if (g_imm.EnsureLoaded()) {
+            HIMC cur = g_imm.GetContext(h);
+            if (cur) {
+                ctx_kind = "window";
+                g_imm.ReleaseContext(h, cur);
+            } else if (g_imm.CreateContext) {
+                if (!ours) ours = g_imm.CreateContext();
+                if (ours) {
+                    prev = g_imm.AssociateContext(h, ours);
+                    swapped = true;
+                    ctx_kind = "ours";
+                }
+            }
+        }
+        ToggleLegacyRawKeyboard(h, true);
+        next_raw_check_ms = GetTickCount64() + 500ULL;
+        PlaceIme(h);
+        Log("[Overlay:IME] Typing ON (ctx=%s, raw_stripped=%zu, loop_translates=%d).",
+            ctx_kind, stripped_raw.size(), loop_translates.load(std::memory_order_relaxed) ? 1 : 0);
+    } else if (!w && on) {
+        on = false;
+        if (g_imm.EnsureLoaded()) {
+            if (HIMC c = g_imm.GetContext(h)) {
+                if (g_imm.NotifyIME) g_imm.NotifyIME(c, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                g_imm.ReleaseContext(h, c);
+            }
+            if (swapped) {
+                g_imm.AssociateContext(h, prev);
+                swapped = false;
+                prev = nullptr;
+            }
+        }
+        ToggleLegacyRawKeyboard(h, false);
+        SetCompose(L"");
+    } else if (on && GetTickCount64() >= next_raw_check_ms) {
+        next_raw_check_ms = GetTickCount64() + 500ULL;
+        ToggleLegacyRawKeyboard(h, true);
+    }
+}
+
+inline std::wstring ReadCompString(HIMC c, DWORD which) {
+    if (!g_imm.GetCompositionStringW) return {};
+    LONG bytes = g_imm.GetCompositionStringW(c, which, nullptr, 0);
+    if (bytes <= 0) return {};
+    std::wstring s(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+    g_imm.GetCompositionStringW(c, which, s.data(), static_cast<DWORD>(bytes));
+    while (!s.empty() && s.back() == L'\0') s.pop_back();
+    return s;
+}
+
+template <class OnResult>
+inline bool HandleMessage(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT* out_res, OnResult&& on_result) {
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        if (!loop_translates.load(std::memory_order_relaxed)) {
+            MSG m{};
+            m.hwnd = h;
+            m.message = msg;
+            m.wParam = wp;
+            m.lParam = lp;
+            m.time = GetMessageTime();
+            DWORD p = GetMessagePos();
+            m.pt = {GET_X_LPARAM(p), GET_Y_LPARAM(p)};
+            self_translate = true;
+            TranslateMessage(&m);
+            self_translate = false;
+        }
+        return false;
+    }
+
+    switch (msg) {
+        case WM_IME_SETCONTEXT:
+            *out_res = DefWindowProcW(h, msg, wp, lp & ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW));
+            return true;
+        case WM_IME_STARTCOMPOSITION:
+            PlaceIme(h);
+            *out_res = 0;
+            return true;
+        case WM_IME_COMPOSITION:
+            if (g_imm.EnsureLoaded()) {
+                if (HIMC c = g_imm.GetContext(h)) {
+                    if (lp & GCS_RESULTSTR) {
+                        std::wstring r = ReadCompString(c, GCS_RESULTSTR);
+                        if (!r.empty()) on_result(r);
+                    }
+                    if (lp & GCS_COMPSTR) {
+                        SetCompose(ReadCompString(c, GCS_COMPSTR));
+                    } else if (lp & GCS_RESULTSTR) {
+                        SetCompose(L"");
+                    }
+                    g_imm.ReleaseContext(h, c);
+                }
+            }
+            PlaceIme(h);
+            *out_res = 0;
+            return true;
+        case WM_IME_ENDCOMPOSITION:
+            SetCompose(L"");
+            *out_res = 0;
+            return true;
+        case WM_IME_CHAR:
+            *out_res = 0; // already delivered via GCS_RESULTSTR
+            return true;
+        case WM_IME_NOTIFY:
+            if (wp == IMN_OPENCANDIDATE || wp == IMN_CHANGECANDIDATE) PlaceIme(h);
+            *out_res = DefWindowProcW(h, msg, wp, lp);
+            return true;
+        case WM_IME_REQUEST:
+        case WM_IME_CONTROL:
+        case WM_IME_SELECT:
+        case WM_IME_KEYDOWN:
+        case WM_IME_KEYUP:
+            *out_res = DefWindowProcW(h, msg, wp, lp);
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool OnDirectInputKeyboardPoll(IDirectInputDevice8W* dev) {
+    if (want.load(std::memory_order_relaxed)) {
+        if (dev && dev->Unacquire() == DI_OK) {
+            di_kbd_released = true;
+            di_kbd_dev = dev;
+        }
+        return true;
+    }
+    if (di_kbd_released && di_kbd_dev == dev && dev) {
+        di_kbd_released = false;
+        di_kbd_dev = nullptr;
+        dev->Acquire();
+    }
+    return false;
+}
+
+} // namespace ime_host
+
+// ============================================================
 // UI Interaction State & Multi-Column Grid + Hover Tooltip
 // ============================================================
 enum class TabKind : int {
@@ -1404,6 +1726,7 @@ struct OverlayState {
     // Input debounce right after opening
     uint64_t opened_at_ms = 0;
     uint64_t last_cat_retry_ms = 0;
+    uint64_t last_synced_cfg_rev = 0;
 
     // Gamepad edge/repeat state
     WORD prev_pad_buttons = 0xFFFF;
@@ -1483,6 +1806,7 @@ struct OverlayState {
 
     void SyncFromConfig() {
         auto cfg = GetConfigSnapshot();
+        last_synced_cfg_rev = cfg.revision;
         sel_buffs.clear();
         for (const auto& g : cat.buff_groups) {
             for (int32_t id : g.all_ids) {
@@ -1566,6 +1890,7 @@ struct OverlayState {
         wep_ids.erase(std::unique(wep_ids.begin(), wep_ids.end()), wep_ids.end());
 
         ApplyOverlaySelection(buff_ids, cat.lower_to_higher_pairs, wep_ids);
+        last_synced_cfg_rev = GetConfigSnapshot().revision;
         if (show_toast) {
             if (!toast_override.empty()) {
                 SetStatus(toast_override);
@@ -1631,12 +1956,17 @@ struct OverlayState {
         RebuildFiltered();
     }
 
+    void SetSearchFocused(bool focused) {
+        search_focused = focused;
+        ime_host::SetWant(open.load(std::memory_order_relaxed) && focused);
+    }
+
     void OpenNow() {
         if (!PullPrebuiltCatalogIfAvailable() && !cat.loaded) {
             catalog::BuildLiveCatalog(cat, false);
         }
         SyncFromConfig();
-        search_focused = false;
+        SetSearchFocused(false);
         dragging_scrollbar = false;
         key_nav_active = false;
         clear_confirm_until_ms = 0;
@@ -1665,7 +1995,7 @@ struct OverlayState {
 
     void CloseNow() {
         open.store(false, std::memory_order_release);
-        search_focused = false;
+        SetSearchFocused(false);
         dragging_scrollbar = false;
         clear_confirm_until_ms = 0;
         WakeWindowThreadForInputSync();
@@ -1722,36 +2052,36 @@ struct OverlayState {
                         return;
                     }
                     if (r_tab_wep.contains(mouse_x, mouse_y)) {
-                        search_focused = false;
+                        SetSearchFocused(false);
                         SwitchTab(TabKind::WeaponPassive);
                     } else if (r_tab_buff.contains(mouse_x, mouse_y)) {
-                        search_focused = false;
+                        SetSearchFocused(false);
                         SwitchTab(TabKind::DormantBuff);
                     } else if (r_search_clear.contains(mouse_x, mouse_y) && !search_w.empty()) {
                         search_w.clear();
                         RebuildFiltered();
                     } else if (r_search.contains(mouse_x, mouse_y)) {
-                        search_focused = true;
+                        SetSearchFocused(true);
                     } else if (r_only_sel.contains(mouse_x, mouse_y)) {
-                        search_focused = false;
+                        SetSearchFocused(false);
                         only_selected = !only_selected;
                         scroll_row = 0;
                         focus_idx = 0;
                         RebuildFiltered();
                     } else if (r_select_all.contains(mouse_x, mouse_y)) {
-                        search_focused = false;
+                        SetSearchFocused(false);
                         HandleSelectAllFiltered();
                     } else if (r_clear_btn.contains(mouse_x, mouse_y)) {
-                        search_focused = false;
+                        SetSearchFocused(false);
                         HandleClearTab();
                     } else if (r_scrollbar.contains(mouse_x, mouse_y) && max_scroll > 0) {
-                        search_focused = false;
+                        SetSearchFocused(false);
                         dragging_scrollbar = true;
                         float t = std::clamp((mouse_y - r_scrollbar.y) / r_scrollbar.h, 0.0f, 1.0f);
                         scroll_row = std::clamp(static_cast<int>(std::lround(t * max_scroll)), 0, max_scroll);
                     } else {
                         int hit = HitTestGrid(mouse_x, mouse_y);
-                        search_focused = false;
+                        SetSearchFocused(false);
                         if (hit >= 0 && hit < total) {
                             focus_idx = hit;
                             ToggleFilteredItem(hit);
@@ -1779,7 +2109,7 @@ struct OverlayState {
                                 search_w.clear();
                                 RebuildFiltered();
                             }
-                            search_focused = false;
+                            SetSearchFocused(false);
                         } else {
                             CloseNow();
                             return;
@@ -1790,7 +2120,7 @@ struct OverlayState {
                             RebuildFiltered();
                         }
                     } else if (ev.code == VK_TAB) {
-                        search_focused = false;
+                        SetSearchFocused(false);
                         SwitchTab(tab == TabKind::WeaponPassive ? TabKind::DormantBuff : TabKind::WeaponPassive);
                     } else if (ev.code == VK_UP) {
                         if (total > 0) {
@@ -1863,7 +2193,7 @@ struct OverlayState {
                     if (ch >= 0x20 && ch != 0x7F) {
                         if (!search_focused) {
                             if (ch < 0x80) break;
-                            search_focused = true;
+                            SetSearchFocused(true);
                         }
                         if (search_w.size() < 40) {
                             search_w.push_back(ch);
@@ -1875,7 +2205,7 @@ struct OverlayState {
                 case UiEvent::GamepadAction: {
                     use_gamepad_hints = true;
                     key_nav_active = true;
-                    search_focused = false;
+                    SetSearchFocused(false);
                     switch (ev.code) {
                         case GP_CANCEL:
                             CloseNow();
@@ -1948,6 +2278,12 @@ struct OverlayState {
                     SyncFromConfig();
                     RebuildFiltered();
                 }
+            }
+        } else {
+            auto cur_cfg = GetConfigSnapshot();
+            if (cur_cfg.revision != last_synced_cfg_rev) {
+                SyncFromConfig();
+                RebuildFiltered();
             }
         }
 
@@ -2109,7 +2445,9 @@ struct OverlayState {
 
         float stx = r_search.x + 40.0f * s;
         float smax_w = r_search.w - 40.0f * s - xbtn_w - 8.0f * s;
-        if (search_w.empty()) {
+        std::wstring ime_comp = search_focused ? ime_host::GetCompose() : std::wstring{};
+        float caret_bb_x = stx;
+        if (search_w.empty() && ime_comp.empty()) {
             dl.PushTextW(atlas, 0, stx, tb_cy - lh_body * 0.5f,
                          L"\u641C\u7D22\u8BCD\u6761\u540D\u79F0\u6216\u8BF4\u660E...",
                          WithAlpha(CLR_DIM, (search_focused ? 0.50f : 0.76f) * alpha), smax_w);
@@ -2117,14 +2455,31 @@ struct OverlayState {
                 dl.PushRect(stx, tb_cy - 10.0f * s, 1.5f, 20.0f * s, WithAlpha(CLR_TEXT_BRIGHT, alpha));
             }
         } else {
-            dl.PushTextW(atlas, 0, stx, tb_cy - lh_body * 0.5f, search_w, WithAlpha(CLR_TEXT_BRIGHT, alpha), smax_w);
-            if (search_focused && std::fmod(anim_time, 1.0f) < 0.55f) {
-                float tw = std::min(smax_w, atlas.MeasureTextW(search_w, 0));
-                dl.PushRect(stx + tw + 2.0f, tb_cy - 10.0f * s, 1.5f, 20.0f * s, WithAlpha(CLR_TEXT_BRIGHT, alpha));
+            float used_w = 0.0f;
+            if (!search_w.empty()) {
+                dl.PushTextW(atlas, 0, stx, tb_cy - lh_body * 0.5f, search_w, WithAlpha(CLR_TEXT_BRIGHT, alpha), smax_w);
+                used_w = std::min(smax_w, atlas.MeasureTextW(search_w, 0));
             }
-            bool clr_hov = r_search_clear.contains(mouse_x, mouse_y);
-            dl.PushCross(r_search_clear.x + r_search_clear.w * 0.5f, tb_cy, 4.8f * s, 1.5f,
-                         WithAlpha(clr_hov ? CLR_TEXT_BRIGHT : CLR_DIM, alpha));
+            if (!ime_comp.empty() && used_w + 8.0f * s < smax_w) {
+                float rem_w = smax_w - used_w;
+                float comp_x = stx + used_w + (used_w > 0.0f ? 2.0f : 0.0f);
+                dl.PushTextW(atlas, 0, comp_x, tb_cy - lh_body * 0.5f, ime_comp, WithAlpha(CLR_GOLD_BRIGHT, alpha), rem_w);
+                float comp_w = std::min(rem_w, atlas.MeasureTextW(ime_comp, 0));
+                dl.PushRect(comp_x, tb_cy + lh_body * 0.42f, comp_w, 1.5f, WithAlpha(CLR_GOLD_BRIGHT, 0.85f * alpha));
+                used_w = (comp_x - stx) + comp_w;
+            }
+            caret_bb_x = stx + used_w + 2.0f;
+            if (search_focused && std::fmod(anim_time, 1.0f) < 0.55f) {
+                dl.PushRect(caret_bb_x, tb_cy - 10.0f * s, 1.5f, 20.0f * s, WithAlpha(CLR_TEXT_BRIGHT, alpha));
+            }
+            if (!search_w.empty()) {
+                bool clr_hov = r_search_clear.contains(mouse_x, mouse_y);
+                dl.PushCross(r_search_clear.x + r_search_clear.w * 0.5f, tb_cy, 4.8f * s, 1.5f,
+                             WithAlpha(clr_hov ? CLR_TEXT_BRIGHT : CLR_DIM, alpha));
+            }
+        }
+        if (search_focused) {
+            ime_host::UpdateCaretFromBackbuffer(g_game_hwnd, caret_bb_x, r_search.y + 4.0f * s, r_search.h);
         }
 
         // Toggle: ☐ 仅看已选 [X]
@@ -2576,7 +2931,10 @@ using FnGetCursorPos         = BOOL(WINAPI*)(LPPOINT);
 using FnGetAsyncKeyState     = SHORT(WINAPI*)(int);
 using FnGetKeyState          = SHORT(WINAPI*)(int);
 using FnGetKeyboardState     = BOOL(WINAPI*)(PBYTE);
+using FnTranslateMessage     = BOOL(WINAPI*)(const MSG*);
 using FnXInputGetState       = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+using FnDIGetDeviceState     = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, LPVOID);
+using FnDIGetDeviceData      = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
 
 inline FnGetRawInputData      g_origGetRawInputData      = nullptr;
 inline FnGetRawInputBuffer    g_origGetRawInputBuffer    = nullptr;
@@ -2587,8 +2945,12 @@ inline FnGetCursorPos         g_origGetPhysicalCursorPos = nullptr;
 inline FnGetAsyncKeyState     g_origGetAsyncKeyState     = nullptr;
 inline FnGetKeyState          g_origGetKeyState          = nullptr;
 inline FnGetKeyboardState     g_origGetKeyboardState     = nullptr;
+inline FnTranslateMessage     g_origTranslateMessage     = nullptr;
 inline FnXInputGetState       g_origXInput14             = nullptr;
 inline FnXInputGetState       g_origXInput13             = nullptr;
+inline FnDIGetDeviceState     g_origDIGetDeviceState     = nullptr;
+inline FnDIGetDeviceData      g_origDIGetDeviceData      = nullptr;
+inline std::atomic<bool>      g_dinput_hooked{false};
 
 inline std::atomic<bool>      g_cursor_held{false};
 inline std::atomic<int64_t>   g_held_cursor_packed{0};
@@ -3520,7 +3882,114 @@ inline BOOL WINAPI Hook_GetKeyboardState(PBYTE keys) {
     return r;
 }
 
+inline BOOL WINAPI Hook_TranslateMessage(const MSG* m) {
+    if (m && !ime_host::self_translate &&
+        (m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN) &&
+        m->hwnd == g_game_hwnd) {
+        ime_host::loop_translates.store(true, std::memory_order_relaxed);
+    }
+    return g_origTranslateMessage(m);
+}
+
+inline bool IsDirectInputKeyboardDevice(IDirectInputDevice8W* dev) {
+    if (!dev) return false;
+    static std::mutex s_mtx;
+    static std::unordered_map<void*, uint8_t> s_cache;
+    {
+        std::lock_guard<std::mutex> lock(s_mtx);
+        auto it = s_cache.find(dev);
+        if (it != s_cache.end()) return it->second == 1;
+    }
+    DIDEVCAPS caps{};
+    caps.dwSize = sizeof(caps);
+    uint8_t is_kbd = (SUCCEEDED(dev->GetCapabilities(&caps)) && ((caps.dwDevType & 0xFF) == DI8DEVTYPE_KEYBOARD)) ? 1 : 2;
+    {
+        std::lock_guard<std::mutex> lock(s_mtx);
+        if (s_cache.size() < 64) s_cache[dev] = is_kbd;
+    }
+    return is_kbd == 1;
+}
+
+inline HRESULT STDMETHODCALLTYPE Hook_DIGetDeviceState(IDirectInputDevice8W* dev, DWORD cb, LPVOID data) {
+    if (cb == 256 && data && ime_host::OnDirectInputKeyboardPoll(dev)) {
+        std::memset(data, 0, cb);
+        return DI_OK;
+    }
+    HRESULT r = g_origDIGetDeviceState(dev, cb, data);
+    if (SUCCEEDED(r) && data && cb == 256 && g_ui.open.load(std::memory_order_relaxed)) {
+        std::memset(data, 0, cb);
+    }
+    return r;
+}
+
+inline HRESULT STDMETHODCALLTYPE Hook_DIGetDeviceData(
+    IDirectInputDevice8W* dev, DWORD cb, LPDIDEVICEOBJECTDATA data, LPDWORD inout, DWORD flags)
+{
+    if (IsDirectInputKeyboardDevice(dev) && ime_host::OnDirectInputKeyboardPoll(dev)) {
+        if (inout) *inout = 0;
+        return DI_OK;
+    }
+    return g_origDIGetDeviceData(dev, cb, data, inout, flags);
+}
+
+inline void EnsureDirectInputHooks() {
+    if (g_dinput_hooked.load(std::memory_order_acquire)) return;
+    HMODULE hdi = GetModuleHandleW(L"dinput8.dll");
+    if (!hdi) return;
+    using FnDI8Create = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
+    auto fnCreate = reinterpret_cast<FnDI8Create>(GetProcAddress(hdi, "DirectInput8Create"));
+    if (!fnCreate) return;
+
+    static const GUID kIidDI8W = {0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+    static const GUID kGuidSysKbd = {0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+
+    IDirectInput8W* di = nullptr;
+    if (FAILED(fnCreate(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, kIidDI8W, reinterpret_cast<void**>(&di), nullptr)) || !di) {
+        return;
+    }
+    IDirectInputDevice8W* dev = nullptr;
+    if (SUCCEEDED(di->CreateDevice(kGuidSysKbd, &dev, nullptr)) && dev) {
+        void** vt = *reinterpret_cast<void***>(dev);
+        void* fn_state = vt[9];
+        void* fn_data  = vt[10];
+        dev->Release();
+        di->Release();
+
+        bool ok_s = (MH_CreateHook(fn_state, reinterpret_cast<LPVOID>(&Hook_DIGetDeviceState),
+                                   reinterpret_cast<LPVOID*>(&g_origDIGetDeviceState)) == MH_OK &&
+                     MH_EnableHook(fn_state) == MH_OK);
+        bool ok_d = (MH_CreateHook(fn_data, reinterpret_cast<LPVOID>(&Hook_DIGetDeviceData),
+                                   reinterpret_cast<LPVOID*>(&g_origDIGetDeviceData)) == MH_OK &&
+                     MH_EnableHook(fn_data) == MH_OK);
+        if (ok_s || ok_d) {
+            g_dinput_hooked.store(true, std::memory_order_release);
+            Log("[Overlay:IME] Hooked DirectInput keyboard (state=%d data=%d).", ok_s ? 1 : 0, ok_d ? 1 : 0);
+        }
+        return;
+    }
+    di->Release();
+}
+
 inline LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (ime_host::wake_msg && msg == ime_host::wake_msg) {
+        ime_host::Sync(hwnd);
+        return 0;
+    }
+    if (ime_host::on || ime_host::want.load(std::memory_order_relaxed)) {
+        ime_host::Sync(hwnd);
+        if (ime_host::on) {
+            LRESULT ime_res = 0;
+            bool handled = ime_host::HandleMessage(hwnd, msg, wParam, lParam, &ime_res, [](const std::wstring& txt) {
+                for (wchar_t ch : txt) {
+                    if (ch >= 0x20 && ch != 0x7F) {
+                        g_ui.PushEvent({UiEvent::CharInput, 0, 0, 0, static_cast<uint32_t>(ch)});
+                    }
+                }
+            });
+            if (handled) return ime_res;
+        }
+    }
+
     const bool blocked = g_ui.open.load(std::memory_order_relaxed);
     const bool focus_lost = (msg == WM_KILLFOCUS) || (msg == WM_ACTIVATEAPP && !wParam);
     const bool focus_back = (msg == WM_SETFOCUS)  || (msg == WM_ACTIVATEAPP && wParam);
@@ -3574,7 +4043,20 @@ inline LRESULT CALLBACK Hook_WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             case WM_KEYDOWN:
             case WM_SYSKEYDOWN: {
                 input_guard::g_ui_owned_keys.Set(static_cast<unsigned>(wParam & 0xFF), true);
-                g_ui.PushEvent({UiEvent::KeyDown, 0, 0, 0, static_cast<uint32_t>(wParam)});
+                bool ime_owns = (wParam == VK_PROCESSKEY);
+                if (!ime_owns && ime_host::on && ime_host::IsComposing()) {
+                    switch (wParam) {
+                        case VK_RETURN: case VK_ESCAPE: case VK_BACK: case VK_SPACE:
+                        case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT:
+                        case VK_TAB: case VK_PRIOR: case VK_NEXT:
+                            ime_owns = true;
+                            break;
+                        default: break;
+                    }
+                }
+                if (!ime_owns) {
+                    g_ui.PushEvent({UiEvent::KeyDown, 0, 0, 0, static_cast<uint32_t>(wParam)});
+                }
                 break;
             }
             case WM_KEYUP:
@@ -3722,6 +4204,7 @@ inline void OnBeforePresent(IDXGISwapChain* sc) {
     if (q) {
         s_in_present = true;
         EnsureWndProcHooked(hwnd);
+        EnsureDirectInputHooks();
         if (want_open && g_ui.pending_open.exchange(false, std::memory_order_acq_rel)) {
             g_ui.OpenNow();
         }
@@ -3812,6 +4295,8 @@ inline bool InstallInputHooks() {
     hook_api(huser, "GetAsyncKeyState",     reinterpret_cast<LPVOID>(&Hook_GetAsyncKeyState),     reinterpret_cast<LPVOID*>(&g_origGetAsyncKeyState));
     hook_api(huser, "GetKeyState",          reinterpret_cast<LPVOID>(&Hook_GetKeyState),          reinterpret_cast<LPVOID*>(&g_origGetKeyState));
     hook_api(huser, "GetKeyboardState",     reinterpret_cast<LPVOID>(&Hook_GetKeyboardState),     reinterpret_cast<LPVOID*>(&g_origGetKeyboardState));
+    hook_api(huser, "TranslateMessage",     reinterpret_cast<LPVOID>(&Hook_TranslateMessage),     reinterpret_cast<LPVOID*>(&g_origTranslateMessage));
+    EnsureDirectInputHooks();
     return true;
 }
 
@@ -3915,6 +4400,7 @@ inline bool InstallDx12Hooks() {
 }
 
 inline void ShutdownOverlay() {
+    ime_host::SetWant(false);
     if (g_game_hwnd && g_orig_wndproc) {
         SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
         g_orig_wndproc = nullptr;

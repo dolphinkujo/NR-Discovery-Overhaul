@@ -359,6 +359,7 @@ class ConfiguratorApp(tk.Tk):
         self.configure(bg=BG_MAIN)
 
         self.cfg = load_toml(TOML_PATH)
+        self._last_toml_sig = self._get_toml_sig()
         self.ui_state = load_ui_state()
 
         self.buff_groups: list[MergedGroup] = []
@@ -1007,7 +1008,35 @@ class ConfiguratorApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("打开失败", str(exc))
 
+    def _get_toml_sig(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(TOML_PATH)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _check_external_toml_sync(self):
+        sig = self._get_toml_sig()
+        if sig is None or sig == self._last_toml_sig:
+            return
+        try:
+            latest = load_toml(TOML_PATH)
+        except Exception:
+            return
+        self._last_toml_sig = sig
+        self.cfg["dormant_power"]["whitelist_buff_ids"] = latest["dormant_power"]["whitelist_buff_ids"]
+        if latest["dormant_power"].get("same_name_tier_pairs"):
+            self.cfg["dormant_power"]["same_name_tier_pairs"] = latest["dormant_power"]["same_name_tier_pairs"]
+        self.cfg["weapon_passive"]["whitelist_effect_ids"] = latest["weapon_passive"]["whitelist_effect_ids"]
+        if self.catalog_loaded:
+            self._sync_selection_from_cfg()
+            self._update_nav_counts()
+            self._refresh_list_view()
+        if hasattr(self, "status_var"):
+            self.status_var.set("已自动同步局内词条选择")
+
     def _poll_live_telemetry(self):
+        self._check_external_toml_sync()
         alive, data = read_live_telemetry()
         if alive and data:
             dll_dir = str(data.get("data_dir", "") or "").strip()
@@ -1313,12 +1342,21 @@ class ConfiguratorApp(tk.Tk):
                     return False
 
         if self.catalog_loaded:
-            buff_ids: list[int] = []
+            known_buff_ids = {i for g in self.buff_groups for i in g.ids}
+            known_wep_ids = {i for g in self.weapon_groups for i in g.ids}
+            extra_buff_ids = [
+                i for i in self.cfg["dormant_power"].get("whitelist_buff_ids", []) if i not in known_buff_ids
+            ]
+            extra_wep_ids = [
+                i for i in self.cfg["weapon_passive"].get("whitelist_effect_ids", []) if i not in known_wep_ids
+            ]
+
+            buff_ids: list[int] = list(extra_buff_ids)
             for g in self.buff_groups:
                 if g.group_name in self.selected_buff_names:
                     buff_ids.extend(g.highest_value_ids())
 
-            wep_ids: list[int] = []
+            wep_ids: list[int] = list(extra_wep_ids)
             for g in self.weapon_groups:
                 if g.group_name in self.selected_weapon_names:
                     wep_ids.extend(g.ids)
@@ -1334,6 +1372,7 @@ class ConfiguratorApp(tk.Tk):
         try:
             register_active_data_dir()
             save_toml(TOML_PATH, self.cfg)
+            self._last_toml_sig = self._get_toml_sig()
             self.status_var.set("已保存，局内约 1 秒自动生效")
             messagebox.showinfo(
                 "已保存",
