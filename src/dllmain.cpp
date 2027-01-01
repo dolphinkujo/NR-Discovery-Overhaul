@@ -42,7 +42,12 @@ std::filesystem::path ResolveDataDirectory(const std::filesystem::path& dll_dir)
         return active_dir;
     }
 
-    // 3. Default back to dll_dir (will auto-rebind once configurator starts or connects)
+    // 3. Standalone DLL fallback: persist under %LOCALAPPDATA%\NRDiscoveryOverhaul if available
+    if (!mod::g_shared_dir.empty()) {
+        return std::filesystem::path(mod::g_shared_dir);
+    }
+
+    // 4. Default back to dll_dir
     return dll_dir;
 }
 
@@ -97,6 +102,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         if (th) CloseHandle(th);
     } else if (reason == DLL_PROCESS_DETACH) {
         mod::g_running.store(false);
+        mod::overlay::ShutdownOverlay();
         if (!mod::g_state_path.empty()) {
             DeleteFileW(mod::g_state_path.c_str());
         }

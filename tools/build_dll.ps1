@@ -45,7 +45,7 @@ if ($LASTEXITCODE -ne 0) { throw "Failed compiling dllmain.cpp" }
 $Objs += $DllObj
 
 $OutDll = Join-Path $DistDir "nr_discovery_overhaul.dll"
-& $ZigExe c++ -target x86_64-windows-gnu -shared -static -O2 -s -o "$OutDll" @Objs -lkernel32 -luser32 "-Wl,--gc-sections" "-Wl,--strip-all"
+& $ZigExe c++ -target x86_64-windows-gnu -shared -static -O2 -s -o "$OutDll" @Objs -lkernel32 -luser32 -lgdi32 -luuid "-Wl,--gc-sections" "-Wl,--strip-all"
 if ($LASTEXITCODE -ne 0) { throw "Failed linking $OutDll" }
 
 Remove-Item (Join-Path $DistDir "nr_discovery_overhaul.pdb") -ErrorAction SilentlyContinue

@@ -43,6 +43,11 @@ $$P_{\text{hit}} = P_{\text{in}} \cdot p_{\text{target}} + (1 - P_{\text{in}}) \
 - **分阶段跨品质升档**：中低观察力阶段主要触发 T1 升 T2；观察力超过自定义门槛后开始触发 T1 直升 T3，默认门槛为 `300`。
 - **池内目标爆率**：按真实权重反算目标命中率。
 
+### 局内交互界面（「观测」）
+- 在圆桌厅堂与**仪式台**交互时新增 **「观测」** 选项，可直接打开局内词条与潜在能力配置界面。
+- 直接从游戏内存读取当前生效的词条与文本数据，支持实时搜索、已选筛选、悬停查看完整说明，勾选后立即生效并同步写入 `nr_discovery_overhaul.toml`。
+- 支持键鼠与手柄操作（`Z`/`C` 或 `LB`/`RB` 切换标签，`X` 仅看已选，`F` 全选，`Del`/`Y` 清空，`Q`/`Esc`/`B` 返回）。
+
 P.S.  游戏每次生成潜在能力里的 Buff 或武器被动词条时，都会从一张对应的候选列表中按权重随机抽取一条，这样的列表我称为**词条池**。上文的**当前池**，指游戏正在抽取的词条池。
 
 ---
@@ -51,12 +56,13 @@ P.S.  游戏每次生成潜在能力里的 Buff 或武器被动词条时，都�
 
 从 GitHub **Releases** 下载最新发行包并解压至英文路径。
 
-1. 运行 `NR_Discovery_Configurator.exe`，点击右上角 **加载 regulation.bin** 选择 `regulation.bin`，勾选目标词条并点击 **保存**。
-2. 通过 Mod Engine 3 加载同目录的 `nr_discovery_overhaul.me3`：
+1. 通过 Mod Engine 3 加载同目录的 `nr_discovery_overhaul.me3`：
    ```powershell
    me3 launch -g nightreign -p nr_discovery_overhaul.me3 --disable-arxan true
    ```
    若使用其他原生 DLL 加载器，直接导入 `nr_discovery_overhaul.dll` 即可。
+2. **局内选择词条与 Buff**：进入圆桌厅堂与**仪式台**交互，选择 **「观测」** 即可勾选武器词条与潜在能力，勾选后实时生效并自动保存。
+3. **高级数值参数调整（可选）**：如需修改观察力上限、曲线指数、升档门槛等参数，可运行 `NR_Discovery_Configurator.exe`，点击右上角 **加载 regulation.bin** 后调整并点击 **保存**。
 
 如需停用，移除 `nr_discovery_overhaul.dll` 即可。
 

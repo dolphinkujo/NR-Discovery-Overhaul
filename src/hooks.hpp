@@ -20,6 +20,9 @@
 
 #include "aob.hpp"
 #include "config.hpp"
+#include "catalog.hpp"
+#include "talk_entry.hpp"
+#include "overlay_ui.hpp"
 #include "MinHook.h"
 
 namespace mod {
@@ -224,12 +227,13 @@ inline const char* GetParamTypeName(const uint8_t* param_data) {
     return reinterpret_cast<const char*>(param_data + 0x0C);
 }
 
-inline uint8_t* FindParamDataByType(const char* target_type) {
+inline std::vector<uint8_t*> FindAllParamDataByType(const char* target_type) {
+    std::vector<uint8_t*> out;
     if (!g_soloParamRepoPtr || !aob::IsValidUserPtr(reinterpret_cast<uintptr_t>(g_soloParamRepoPtr))) {
-        return nullptr;
+        return out;
     }
     uintptr_t repo = *g_soloParamRepoPtr;
-    if (!aob::IsValidUserPtr(repo)) return nullptr;
+    if (!aob::IsValidUserPtr(repo)) return out;
 
     for (uint32_t i = 0; i < 0xFE; ++i) {
         uintptr_t slot = repo + static_cast<uintptr_t>(i) * 0x48 + 0x80;
@@ -245,11 +249,16 @@ inline uint8_t* FindParamDataByType(const char* target_type) {
         const char* tp = GetParamTypeName(reinterpret_cast<const uint8_t*>(pdata));
         if (tp && aob::IsValidUserPtr(reinterpret_cast<uintptr_t>(tp))) {
             if (std::strncmp(tp, target_type, 64) == 0) {
-                return reinterpret_cast<uint8_t*>(pdata);
+                out.push_back(reinterpret_cast<uint8_t*>(pdata));
             }
         }
     }
-    return nullptr;
+    return out;
+}
+
+inline uint8_t* FindParamDataByType(const char* target_type) {
+    auto list = FindAllParamDataByType(target_type);
+    return list.empty() ? nullptr : list.front();
 }
 
 inline uint8_t* GetAttachEffectTableParamData() {
@@ -1324,6 +1333,9 @@ inline bool InitHooks() {
         }
     }
 
+    talk_entry::InitTalkEntryHooks();
+    overlay::InstallDx12Hooks();
+
     return ok_any;
 }
 
@@ -1344,7 +1356,7 @@ inline void WriteLiveStateSnapshot() {
 
     std::ostringstream oss;
     oss << "{\n"
-        << "  \"version\": \"0.4.2\",\n"
+        << "  \"version\": \"0.5.0\",\n"
         << "  \"pid\": " << GetCurrentProcessId() << ",\n"
         << "  \"ts_ms\": " << ts_ms << ",\n"
         << "  \"data_dir\": \"" << data_dir_utf8 << "\",\n"
@@ -1496,12 +1508,76 @@ inline bool PollUiCommandFile() {
     return h1 || h2;
 }
 
+inline void ApplyOverlaySelection(
+    const std::vector<int32_t>& buff_ids,
+    const std::vector<int32_t>& tier_pairs,
+    const std::vector<int32_t>& wep_ids)
+{
+    ModConfig snap;
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mtx);
+        g_cfg.whitelist_buff_ids.clear();
+        for (int32_t id : buff_ids) g_cfg.whitelist_buff_ids.insert(id);
+
+        if (!tier_pairs.empty()) {
+            g_cfg.lower_to_higher_buff.clear();
+            for (size_t i = 0; i + 1 < tier_pairs.size(); i += 2) {
+                if (tier_pairs[i] != tier_pairs[i + 1]) {
+                    g_cfg.lower_to_higher_buff[tier_pairs[i]] = tier_pairs[i + 1];
+                }
+            }
+        }
+
+        g_cfg.whitelist_effect_ids.clear();
+        for (int32_t id : wep_ids) g_cfg.whitelist_effect_ids.insert(id);
+
+        g_cfg.revision = ++g_cfg_rev_counter;
+        snap = g_cfg;
+    }
+
+    bool saved = cfg_util::SaveWhitelistsToToml(g_cfg_path, snap, buff_ids, tier_pairs, wep_ids);
+    if (saved) {
+        FILETIME ft{};
+        if (QueryConfigWriteTime(ft)) {
+            g_cfg_last_write = ft;
+            g_cfg_has_mtime = true;
+        }
+        Log("[Overlay:Save] Applied & saved to %s (buffs=%zu, pairs=%zu, weapons=%zu).",
+            WideToUtf8(g_cfg_path).c_str(), buff_ids.size(), tier_pairs.size() / 2, wep_ids.size());
+    } else {
+        Log("[Overlay:Save] Applied in memory, but failed to write %s.", WideToUtf8(g_cfg_path).c_str());
+    }
+
+    WriteLiveStateSnapshot();
+}
+
 inline void RunBackgroundLoop() {
     uint32_t tick_count = 0;
+    bool catalog_prebuilt = false;
+
+    // Pre-compile HLSL shader bytecode off the render thread so first open has zero D3DCompile stutter
+    overlay::PrecompileShadersOnBackground();
 
     while (g_running.load()) {
         ++tick_count;
         auto cfg = GetConfigSnapshot();
+
+        if (!overlay::g_dx12_hooks_installed.load(std::memory_order_relaxed) && (tick_count % 20 == 0)) {
+            overlay::InstallDx12Hooks();
+        }
+
+        // Asynchronously pre-build the live catalog and pre-rasterize all glyphs off the render thread
+        // as soon as SoloParamRepository & CSMsgRepositoryImp are populated.
+        if (!catalog_prebuilt && (tick_count % 10 == 0)) {
+            if (talk_entry::ResolveMsgRepoInstance() != nullptr) {
+                catalog::LiveCatalog prebuilt;
+                if (catalog::BuildLiveCatalog(prebuilt, true)) {
+                    overlay::PrewarmFontAtlasOnBackground(prebuilt);
+                    overlay::PublishPrebuiltCatalog(std::move(prebuilt));
+                    catalog_prebuilt = true;
+                }
+            }
+        }
 
         bool need_state_push = false;
         if (tick_count % 2 == 0) {

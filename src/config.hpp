@@ -222,4 +222,205 @@ inline bool LoadConfig(const std::wstring& path, ModConfig& cfg, uint64_t next_r
     return true;
 }
 
+inline std::string FormatIntArrayToml(const std::vector<int32_t>& ids) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << ids[i];
+    }
+    oss << "]";
+    return oss.str();
+}
+
+inline std::string BuildDefaultToml(
+    const ModConfig& cfg,
+    const std::vector<int32_t>& buff_ids,
+    const std::vector<int32_t>& tier_pairs,
+    const std::vector<int32_t>& wep_ids)
+{
+    auto bstr = [](bool v) { return v ? "true" : "false"; };
+    auto fstr = [](float v) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", v);
+        return std::string(buf);
+    };
+
+    std::ostringstream oss;
+    oss << "[general]\n"
+        << "enabled = " << bstr(cfg.enabled) << "\n"
+        << "base_discovery = " << fstr(cfg.base_discovery) << "\n"
+        << "cap_discovery = " << fstr(cfg.cap_discovery) << "\n"
+        << "curve_exponent = " << fstr(cfg.curve_exponent) << "\n"
+        << "team_max_discovery = " << bstr(cfg.team_max_discovery) << "\n"
+        << "auto_reload_config = " << bstr(cfg.auto_reload_config) << "\n\n"
+        << "[dormant_power]\n"
+        << "enabled = " << bstr(cfg.dormant_enabled) << "\n"
+        << "max_target_hit_chance = " << fstr(cfg.max_target_hit_chance) << "\n"
+        << "enable_pool_upgrade = " << bstr(cfg.enable_pool_upgrade) << "\n"
+        << "upgrade_target_table_id = " << cfg.upgrade_target_table_id << "\n"
+        << "max_blue_to_purple_pool_chance = " << fstr(cfg.max_blue_to_purple_pool_chance) << "\n"
+        << "max_special_to_numeric_pool_chance = " << fstr(cfg.max_special_to_numeric_pool_chance) << "\n"
+        << "cross_pool_whitelist_redirect = " << bstr(cfg.cross_pool_whitelist_redirect) << "\n"
+        << "max_cross_pool_redirect_chance = " << fstr(cfg.max_cross_pool_redirect_chance) << "\n"
+        << "whitelist_buff_ids = " << FormatIntArrayToml(buff_ids) << "\n"
+        << "same_name_tier_pairs = " << FormatIntArrayToml(tier_pairs) << "\n\n"
+        << "[weapon_passive]\n"
+        << "enabled = " << bstr(cfg.weapon_enabled) << "\n"
+        << "allow_cross_rarity = " << bstr(cfg.allow_cross_rarity) << "\n"
+        << "max_tier1_to_tier2_chance = " << fstr(cfg.max_tier1_to_tier2_chance) << "\n"
+        << "tier3_jump_threshold = " << fstr(cfg.tier3_jump_threshold) << "\n"
+        << "max_tier1_to_tier3_chance = " << fstr(cfg.max_tier1_to_tier3_chance) << "\n"
+        << "max_tier2_to_tier3_chance = " << fstr(cfg.max_tier2_to_tier3_chance) << "\n"
+        << "allow_extended_tiers = " << bstr(cfg.allow_extended_tiers) << "\n"
+        << "max_extended_tier_chance = " << fstr(cfg.max_extended_tier_chance) << "\n"
+        << "enable_effect_weighting = " << bstr(cfg.enable_effect_weighting) << "\n"
+        << "max_effect_hit_chance = " << fstr(cfg.max_effect_hit_chance) << "\n"
+        << "whitelist_effect_ids = " << FormatIntArrayToml(wep_ids) << "\n\n"
+        << "[debug]\n"
+        << "enabled = " << bstr(cfg.debug_enabled) << "\n"
+        << "verbose_log = " << bstr(cfg.verbose_log) << "\n"
+        << "enable_hotkeys = " << bstr(cfg.enable_hotkeys) << "\n";
+    return oss.str();
+}
+
+// Updates only whitelist_buff_ids, same_name_tier_pairs, and whitelist_effect_ids in-place
+// while preserving all other sections, keys, and comments. Creates a default TOML if absent.
+inline bool SaveWhitelistsToToml(
+    const std::wstring& path,
+    const ModConfig& cfg,
+    const std::vector<int32_t>& buff_ids,
+    const std::vector<int32_t>& tier_pairs,
+    const std::vector<int32_t>& wep_ids)
+{
+    if (path.empty()) return false;
+    std::filesystem::path fpath(path);
+    std::error_code ec;
+    if (fpath.has_parent_path()) {
+        std::filesystem::create_directories(fpath.parent_path(), ec);
+    }
+
+    std::string output;
+    std::ifstream in{fpath};
+    if (!in.is_open()) {
+        output = BuildDefaultToml(cfg, buff_ids, tier_pairs, wep_ids);
+    } else {
+        std::vector<std::string> lines;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(std::move(line));
+        }
+        in.close();
+
+        bool wrote_buff = false;
+        bool wrote_pairs = false;
+        bool wrote_wep = false;
+        bool has_dormant_sec = false;
+        bool has_weapon_sec = false;
+
+        std::vector<std::string> out_lines;
+        out_lines.reserve(lines.size() + 8);
+
+        std::string cur_sec;
+        bool skipping_multiline = false;
+
+        auto flush_missing_in_section = [&](const std::string& sec) {
+            if (sec == "dormant_power") {
+                if (!wrote_buff) {
+                    out_lines.push_back("whitelist_buff_ids = " + FormatIntArrayToml(buff_ids));
+                    wrote_buff = true;
+                }
+                if (!wrote_pairs) {
+                    out_lines.push_back("same_name_tier_pairs = " + FormatIntArrayToml(tier_pairs));
+                    wrote_pairs = true;
+                }
+            } else if (sec == "weapon_passive") {
+                if (!wrote_wep) {
+                    out_lines.push_back("whitelist_effect_ids = " + FormatIntArrayToml(wep_ids));
+                    wrote_wep = true;
+                }
+            }
+        };
+
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string& raw = lines[i];
+            std::string clean = Trim(StripComment(raw));
+
+            if (skipping_multiline) {
+                if (clean.find(']') != std::string::npos) {
+                    skipping_multiline = false;
+                }
+                continue;
+            }
+
+            if (!clean.empty() && clean.front() == '[' && clean.back() == ']') {
+                flush_missing_in_section(cur_sec);
+                cur_sec = Trim(clean.substr(1, clean.size() - 2));
+                if (cur_sec == "dormant_power") has_dormant_sec = true;
+                if (cur_sec == "weapon_passive") has_weapon_sec = true;
+                out_lines.push_back(raw);
+                continue;
+            }
+
+            auto eq = clean.find('=');
+            if (eq != std::string::npos) {
+                std::string key = Trim(clean.substr(0, eq));
+                std::string val = Trim(clean.substr(eq + 1));
+                bool is_target =
+                    (cur_sec == "dormant_power" && (key == "whitelist_buff_ids" || key == "same_name_tier_pairs")) ||
+                    (cur_sec == "weapon_passive" && key == "whitelist_effect_ids");
+
+                if (is_target) {
+                    if (!val.empty() && val.front() == '[' && val.find(']') == std::string::npos) {
+                        skipping_multiline = true;
+                    }
+                    if (cur_sec == "dormant_power" && key == "whitelist_buff_ids") {
+                        out_lines.push_back("whitelist_buff_ids = " + FormatIntArrayToml(buff_ids));
+                        wrote_buff = true;
+                    } else if (cur_sec == "dormant_power" && key == "same_name_tier_pairs") {
+                        out_lines.push_back("same_name_tier_pairs = " + FormatIntArrayToml(tier_pairs));
+                        wrote_pairs = true;
+                    } else if (cur_sec == "weapon_passive" && key == "whitelist_effect_ids") {
+                        out_lines.push_back("whitelist_effect_ids = " + FormatIntArrayToml(wep_ids));
+                        wrote_wep = true;
+                    }
+                    continue;
+                }
+            }
+
+            out_lines.push_back(raw);
+        }
+
+        flush_missing_in_section(cur_sec);
+
+        if (!has_dormant_sec) {
+            out_lines.push_back("");
+            out_lines.push_back("[dormant_power]");
+            out_lines.push_back("whitelist_buff_ids = " + FormatIntArrayToml(buff_ids));
+            out_lines.push_back("same_name_tier_pairs = " + FormatIntArrayToml(tier_pairs));
+        }
+        if (!has_weapon_sec) {
+            out_lines.push_back("");
+            out_lines.push_back("[weapon_passive]");
+            out_lines.push_back("whitelist_effect_ids = " + FormatIntArrayToml(wep_ids));
+        }
+
+        std::ostringstream oss;
+        for (const auto& l : out_lines) {
+            oss << l << "\n";
+        }
+        output = oss.str();
+    }
+
+    std::wstring tmp_path = path + L".tmp";
+    {
+        std::ofstream out{std::filesystem::path(tmp_path), std::ios::out | std::ios::trunc | std::ios::binary};
+        if (!out.is_open()) return false;
+        out.write(output.data(), static_cast<std::streamsize>(output.size()));
+        if (!out.good()) return false;
+    }
+    return MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
 } // namespace cfg_util
